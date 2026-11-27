@@ -4,7 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use std::os::unix::fs::MetadataExt;
 
@@ -72,6 +74,43 @@ pub fn list_children(dir: &Path, opts: &ScanOptions) -> io::Result<Vec<Child>> {
         });
     }
     Ok(out)
+}
+
+pub enum Request {
+    Measure { path: PathBuf, device: u64 },
+    Stop,
+}
+
+pub enum Outcome {
+    Measured {
+        path: PathBuf,
+        device: u64,
+        measure: Measure,
+    },
+}
+
+pub fn spawn(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while let Ok(request) = rx.recv() {
+            match request {
+                Request::Stop => break,
+                Request::Measure { path, device } => {
+                    let mut opts = opts.clone();
+                    opts.device = device;
+                    let measure = measure(&path, &opts);
+                    let partial_cancel = opts.cancel.load(Ordering::Relaxed);
+                    let _ = tx.send(Outcome::Measured {
+                        path,
+                        device,
+                        measure,
+                    });
+                    if partial_cancel {
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }
 
 pub fn measure(dir: &Path, opts: &ScanOptions) -> Measure {
@@ -327,6 +366,39 @@ mod tests {
         let measured = measure(&dir, &opts(&dir, device_of(&dir), true));
         assert!(measured.partial);
         assert!(measured.total_bytes < file_bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spawn_measures_one_directory_then_stops() {
+        let dir = tmp("worker");
+        fs::write(dir.join("file"), b"abc").unwrap();
+        let device = device_of(&dir);
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let handle = spawn(opts(&dir, device, false), req_rx, out_tx);
+        req_tx
+            .send(Request::Measure {
+                path: dir.clone(),
+                device,
+            })
+            .unwrap();
+        match out_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+        {
+            Outcome::Measured {
+                path,
+                device: got,
+                measure,
+            } => {
+                assert_eq!(path, dir);
+                assert_eq!(got, device);
+                assert!(!measure.partial);
+            }
+        }
+        req_tx.send(Request::Stop).unwrap();
+        handle.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }
