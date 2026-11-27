@@ -115,19 +115,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let start = window_start(app.window_offset(), len, cursor, body_height);
     app.set_window_offset(start);
     let rows = view_rows(app);
+    let columns = columns(&rows, width);
     for (offset, row) in rows.iter().skip(start).take(body_height).enumerate() {
         let style = if row.selected {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
             Style::default()
         };
-        let text = clip(
-            &format!(
-                "{:<40} {:>10} {:<16} {}",
-                row.name, row.size, row.bar, row.marker
-            ),
-            width,
-        );
+        let text = clip(&render_row(row, &columns), width);
         let y = area.y + 1 + offset as u16;
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(text, style))),
@@ -149,6 +144,86 @@ fn window_start(scroll: usize, len: usize, cursor: usize, height: usize) -> usiz
         scroll = cursor + 1 - height;
     }
     scroll
+}
+
+struct Columns {
+    name: usize,
+    size: usize,
+    bar: usize,
+    marker: usize,
+}
+
+/// Name column is the longest name that still leaves the size on screen.
+/// The bar and the marker drop off first when the terminal is narrow.
+fn columns(rows: &[Row], width: usize) -> Columns {
+    let longest_name = rows.iter().map(|row| row.name.chars().count()).max().unwrap_or(0);
+    let size = rows
+        .iter()
+        .map(|row| row.size.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut bar = if rows.iter().any(|row| !row.bar.is_empty()) { 16 } else { 0 };
+    let mut marker = rows.iter().map(|row| row.marker.chars().count()).max().unwrap_or(0);
+    let name_target = longest_name.min(width.saturating_sub(1 + size));
+    while bar > 0 || marker > 0 {
+        let mut used = name_target + 1 + size;
+        if bar > 0 {
+            used += 1 + bar;
+        }
+        if marker > 0 {
+            used += 1 + marker;
+        }
+        if used <= width {
+            break;
+        }
+        if marker > 0 {
+            marker = 0;
+        } else {
+            bar = 0;
+        }
+    }
+    let mut tail = 1 + size;
+    if bar > 0 {
+        tail += 1 + bar;
+    }
+    if marker > 0 {
+        tail += 1 + marker;
+    }
+    Columns {
+        name: longest_name.min(width.saturating_sub(tail)),
+        size,
+        bar,
+        marker,
+    }
+}
+
+fn render_row(row: &Row, columns: &Columns) -> String {
+    let mut line = pad(&row.name, columns.name, false);
+    line.push(' ');
+    line.push_str(&pad(&row.size, columns.size, true));
+    if columns.bar > 0 {
+        line.push(' ');
+        line.push_str(&pad(&row.bar, columns.bar, false));
+    }
+    if columns.marker > 0 {
+        line.push(' ');
+        line.push_str(&pad(row.marker, columns.marker, false));
+    }
+    line
+}
+
+fn pad(text: &str, width: usize, right: bool) -> String {
+    let count = text.chars().count();
+    if count > width {
+        return text.chars().take(width).collect();
+    }
+    let fill = " ".repeat(width - count);
+    if right {
+        format!("{fill}{text}")
+    } else {
+        format!("{text}{fill}")
+    }
 }
 
 fn clip(text: &str, width: usize) -> String {
@@ -349,6 +424,85 @@ mod tests {
         let shifted = body(&mut app);
         assert!(shifted.contains("d00"), "{shifted}");
         assert!(!shifted.contains("d06"), "{shifted}");
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn size_column_starts_after_the_longest_name() {
+        let mut app = App::new(vec![PathBuf::from("/work")]);
+        app.show_children(
+            vec![
+                child("a", Kind::File, false, 0),
+                child("longer", Kind::File, false, 0),
+            ],
+            Some(1),
+        );
+        app.apply_measure(
+            PathBuf::from("/work/a"),
+            1,
+            Measure {
+                total_bytes: 1024,
+                partial: false,
+            },
+        );
+        app.apply_measure(
+            PathBuf::from("/work/longer"),
+            1,
+            Measure {
+                total_bytes: 2048,
+                partial: false,
+            },
+        );
+        let lines = screen(&mut app, 80, 6);
+        let short = lines.iter().find(|line| line.starts_with("a ")).unwrap();
+        let long = lines.iter().find(|line| line.starts_with("longer")).unwrap();
+        let size_at = long.find("2.0KB").unwrap();
+        assert_eq!(size_at, "longer".len() + 1, "{long}");
+        assert_eq!(short.find("1.0KB"), Some(size_at), "{short}");
+    }
+
+    #[test]
+    fn a_name_longer_than_the_terminal_does_not_push_size_off_screen() {
+        let mut app = App::new(vec![PathBuf::from("/work")]);
+        let huge = "n".repeat(80);
+        app.show_children(
+            vec![
+                child(&huge, Kind::File, false, 0),
+                child("cat", Kind::File, false, 0),
+            ],
+            Some(1),
+        );
+        app.apply_measure(
+            PathBuf::from(format!("/work/{huge}")),
+            1,
+            Measure {
+                total_bytes: 1024,
+                partial: false,
+            },
+        );
+        app.apply_measure(
+            PathBuf::from("/work/cat"),
+            1,
+            Measure {
+                total_bytes: 1024,
+                partial: false,
+            },
+        );
+        let lines = screen(&mut app, 40, 6);
+        let long = lines.iter().find(|line| line.starts_with("nnn")).unwrap();
+        let short = lines.iter().find(|line| line.contains("cat")).unwrap();
+        let at = long.find("1.0KB").unwrap_or_else(|| panic!("{long}"));
+        assert_eq!(short.find("1.0KB"), Some(at), "{short}");
+        assert!(at + "1.0KB".len() <= 40, "{long}");
     }
 
     #[test]
