@@ -1,12 +1,15 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
+
+use rayon::prelude::*;
 
 use std::os::unix::fs::MetadataExt;
 
@@ -187,19 +190,17 @@ fn worker_loop(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) {
                 let mut opts = opts.clone();
                 opts.device = device;
                 opts.epoch = epoch;
-                if let Some(overlap) = opts.overlap.clone() {
-                    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                    overlap.peak.fetch_max(now, Ordering::SeqCst);
-                    let start = std::time::Instant::now();
-                    while overlap.in_flight.load(Ordering::SeqCst) < overlap.wait_for
-                        && start.elapsed() < std::time::Duration::from_millis(400)
-                    {
-                        thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                }
-                let measure = measure(&path, &opts);
-                if let Some(overlap) = &opts.overlap {
-                    overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let tracked = enter_overlap(&opts);
+                let measure = measure_with(&path, &opts, &|child, child_measure| {
+                    let _ = tx.send(Outcome::Measured {
+                        path: child.to_path_buf(),
+                        device,
+                        epoch,
+                        measure: child_measure,
+                    });
+                });
+                if tracked {
+                    leave_overlap(&opts);
                 }
                 let partial_cancel = opts.cancel.load(Ordering::Relaxed);
                 let _ = tx.send(Outcome::Measured {
@@ -216,57 +217,245 @@ fn worker_loop(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn measure(dir: &Path, opts: &ScanOptions) -> Measure {
-    let mut seen = HashSet::new();
-    measure_inner(dir, opts, &mut seen)
+    measure_with(dir, opts, &|_, _| {})
 }
 
-fn abandoned(opts: &ScanOptions) -> bool {
-    opts.cancel.load(Ordering::Relaxed) || opts.generation.load(Ordering::Relaxed) != opts.epoch
-}
-
-fn measure_inner(dir: &Path, opts: &ScanOptions, seen: &mut HashSet<(u64, u64)>) -> Measure {
+fn measure_with(dir: &Path, opts: &ScanOptions, report: &(dyn Fn(&Path, Measure) + Sync)) -> Measure {
+    ensure_pool();
     if abandoned(opts) {
         return Measure {
             total_bytes: 0,
             partial: true,
         };
     }
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(_) => {
-            return Measure {
-                total_bytes: 0,
-                partial: true,
-            };
-        }
-    };
-    let mut total = 0u64;
-    if seen.insert((meta.dev(), meta.ino())) {
-        total += allocated_bytes(&meta);
+    let global = Acc::new();
+    let partial = walk_dir(dir, None, &global, &global, opts, true, report);
+    Measure {
+        total_bytes: global.total.load(Ordering::Acquire),
+        partial,
     }
-    let file_type = meta.file_type();
-    if file_type.is_symlink() || !file_type.is_dir() || meta.dev() != opts.device {
-        return Measure {
-            total_bytes: total,
-            partial: false,
-        };
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => {
-            return Measure {
-                total_bytes: total,
-                partial: true,
-            };
-        }
+}
+
+fn abandoned(opts: &ScanOptions) -> bool {
+    opts.cancel.load(Ordering::Relaxed) || opts.generation.load(Ordering::Relaxed) != opts.epoch
+}
+
+fn enter_overlap(opts: &ScanOptions) -> bool {
+    let Some(overlap) = &opts.overlap else {
+        return false;
     };
-    let mut partial = false;
-    for entry in entries {
+    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    overlap.peak.fetch_max(now, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    while overlap.in_flight.load(Ordering::SeqCst) < overlap.wait_for
+        && start.elapsed() < std::time::Duration::from_millis(400)
+    {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
+fn leave_overlap(opts: &ScanOptions) {
+    if let Some(overlap) = &opts.overlap {
+        overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn ensure_pool() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_count())
+            .build_global();
+    });
+}
+
+const SHARDS: usize = 32;
+
+struct Acc {
+    seen: Vec<Mutex<HashSet<(u64, u64)>>>,
+    total: AtomicU64,
+}
+
+impl Acc {
+    fn new() -> Self {
+        let mut seen = Vec::with_capacity(SHARDS);
+        for _ in 0..SHARDS {
+            seen.push(Mutex::new(HashSet::new()));
+        }
+        Self {
+            seen,
+            total: AtomicU64::new(0),
+        }
+    }
+
+    fn insert(&self, dev: u64, ino: u64) -> bool {
+        let shard = (ino as usize) % SHARDS;
+        self.seen[shard].lock().expect("inode set").insert((dev, ino))
+    }
+
+    fn add(&self, bytes: u64) {
+        self.total.fetch_add(bytes, Ordering::AcqRel);
+    }
+}
+
+fn charge(local: &Acc, global: &Acc, dev: u64, ino: u64, bytes: u64) {
+    if std::ptr::eq(local, global) {
+        if global.insert(dev, ino) {
+            global.add(bytes);
+        }
+        return;
+    }
+    if global.insert(dev, ino) {
+        global.add(bytes);
+    }
+    if local.insert(dev, ino) {
+        local.add(bytes);
+    }
+}
+
+#[derive(Clone)]
+struct Ent {
+    name: OsString,
+    dev: u64,
+    ino: u64,
+    alloc: u64,
+    kind: Kind,
+}
+
+struct Listing {
+    entries: Vec<Ent>,
+    partial: bool,
+}
+
+fn walk_dir(
+    path: &Path,
+    known: Option<Ent>,
+    local: &Acc,
+    global: &Acc,
+    opts: &ScanOptions,
+    report_children: bool,
+    report: &(dyn Fn(&Path, Measure) + Sync),
+) -> bool {
+    if abandoned(opts) {
+        return true;
+    }
+    let info = match known {
+        Some(info) => info,
+        None => match stat_ent(path, None) {
+            Some(info) => info,
+            None => return true,
+        },
+    };
+    let leaf = info.kind != Kind::Directory || info.dev != opts.device;
+    charge(local, global, info.dev, info.ino, info.alloc);
+    if leaf {
+        return false;
+    }
+    let listing = match list_dir(path) {
+        Ok(listing) => listing,
+        Err(_) => return true,
+    };
+    let mut partial = listing.partial;
+    let mut subdirs: Vec<(PathBuf, Ent)> = Vec::new();
+    for ent in listing.entries {
         if abandoned(opts) {
             partial = true;
             break;
         }
+        if ent.name == "." || ent.name == ".." {
+            continue;
+        }
+        let child = path.join(&ent.name);
+        if ent.kind != Kind::Directory || ent.dev != opts.device {
+            charge(local, global, ent.dev, ent.ino, ent.alloc);
+            if report_children && ent.kind == Kind::Directory {
+                report(
+                    &child,
+                    Measure {
+                        total_bytes: ent.alloc,
+                        partial: false,
+                    },
+                );
+            }
+            continue;
+        }
+        if directory_excluded(&child, &opts.roots, &opts.excludes) {
+            continue;
+        }
+        subdirs.push((child, ent));
+    }
+    if subdirs.is_empty() {
+        return partial;
+    }
+    let child_partial = AtomicBool::new(partial);
+    let parallel = subdirs.len() >= 2;
+    let run = |child: &Path, ent: Ent| {
+        let tracked = parallel && enter_overlap(opts);
+        let was_partial = if report_children {
+            let owned = Acc::new();
+            let was_partial = walk_dir(child, Some(ent), &owned, global, opts, false, report);
+            report(
+                child,
+                Measure {
+                    total_bytes: owned.total.load(Ordering::Acquire),
+                    partial: was_partial,
+                },
+            );
+            was_partial
+        } else {
+            walk_dir(child, Some(ent), local, global, opts, false, report)
+        };
+        if tracked {
+            leave_overlap(opts);
+        }
+        if was_partial {
+            child_partial.store(true, Ordering::Release);
+        }
+    };
+    if parallel {
+        subdirs.into_par_iter().for_each(|(child, ent)| run(&child, ent));
+    } else if let Some((child, ent)) = subdirs.pop() {
+        run(&child, ent);
+    }
+    child_partial.load(Ordering::Acquire)
+}
+
+fn stat_ent(path: &Path, name: Option<OsString>) -> Option<Ent> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let file_type = meta.file_type();
+    let kind = if file_type.is_symlink() {
+        Kind::Symlink
+    } else if file_type.is_dir() {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    Some(Ent {
+        name: name.unwrap_or_default(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        alloc: allocated_bytes(&meta),
+        kind,
+    })
+}
+
+fn list_dir(dir: &Path) -> io::Result<Listing> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(listing) = list_dir_bulk(dir) {
+            return Ok(listing);
+        }
+    }
+    list_dir_std(dir)
+}
+
+fn list_dir_std(dir: &Path) -> io::Result<Listing> {
+    let mut entries = Vec::new();
+    let mut partial = false;
+    for entry in fs::read_dir(dir)? {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -275,37 +464,238 @@ fn measure_inner(dir: &Path, opts: &ScanOptions, seen: &mut HashSet<(u64, u64)>)
             }
         };
         let path = entry.path();
-        let child_meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => {
-                partial = true;
-                continue;
+        match stat_ent(&path, Some(entry.file_name())) {
+            Some(ent) => entries.push(ent),
+            None => partial = true,
+        }
+    }
+    Ok(Listing { entries, partial })
+}
+
+#[cfg(target_os = "macos")]
+fn list_dir_bulk(dir: &Path) -> io::Result<Listing> {
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    const ATTR_DIR_ALLOCSIZE: u32 = 0x0000_0008;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct Fd(i32);
+    impl Drop for Fd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
             }
+        }
+    }
+    let _fd = Fd(fd);
+    let mut attrlist = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_NAME
+            | ATTR_CMN_DEVID
+            | ATTR_CMN_OBJTYPE
+            | ATTR_CMN_FILEID
+            | ATTR_CMN_ERROR,
+        volattr: 0,
+        dirattr: ATTR_DIR_ALLOCSIZE,
+        fileattr: ATTR_FILE_ALLOCSIZE,
+        forkattr: 0,
+    };
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut entries = Vec::new();
+    let mut partial = false;
+    loop {
+        let count = unsafe {
+            libc::getattrlistbulk(
+                fd,
+                &mut attrlist as *mut AttrList as *mut libc::c_void,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+            )
         };
-        let child_type = child_meta.file_type();
-        if child_type.is_symlink() || !child_type.is_dir() {
-            if seen.insert((child_meta.dev(), child_meta.ino())) {
-                total += allocated_bytes(&child_meta);
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        for _ in 0..count {
+            if offset + 4 > buf.len() {
+                partial = true;
+                break;
             }
-            continue;
-        }
-        if child_meta.dev() != opts.device {
-            if seen.insert((child_meta.dev(), child_meta.ino())) {
-                total += allocated_bytes(&child_meta);
+            let entry_len = u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+            if entry_len < 4 || offset + entry_len > buf.len() {
+                partial = true;
+                break;
             }
-            continue;
+            match parse_bulk_entry(&buf[offset..offset + entry_len]) {
+                Some((mut ent, sized)) => {
+                    if !sized {
+                        match stat_ent(&dir.join(&ent.name), Some(ent.name.clone())) {
+                            Some(stat) => {
+                                ent.dev = stat.dev;
+                                ent.ino = stat.ino;
+                                ent.alloc = stat.alloc;
+                                ent.kind = stat.kind;
+                            }
+                            None => {
+                                partial = true;
+                                offset += entry_len;
+                                continue;
+                            }
+                        }
+                    }
+                    entries.push(ent);
+                }
+                None => partial = true,
+            }
+            offset += entry_len;
         }
-        if directory_excluded(&path, &opts.roots, &opts.excludes) {
-            continue;
+    }
+    Ok(Listing { entries, partial })
+}
+
+#[cfg(target_os = "macos")]
+fn parse_bulk_entry(entry: &[u8]) -> Option<(Ent, bool)> {
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+    const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    const ATTR_DIR_ALLOCSIZE: u32 = 0x0000_0008;
+    const VDIR: u32 = 2;
+    const VLNK: u32 = 5;
+
+    if entry.len() < 4 + 20 {
+        return None;
+    }
+    let mut offset = 4usize;
+    let common = u32::from_ne_bytes(entry.get(offset..offset + 4)?.try_into().ok()?);
+    let dirattr = u32::from_ne_bytes(entry.get(offset + 8..offset + 12)?.try_into().ok()?);
+    let fileattr = u32::from_ne_bytes(entry.get(offset + 12..offset + 16)?.try_into().ok()?);
+    offset += 20;
+    let mut name = OsString::new();
+    if common & ATTR_CMN_NAME != 0 {
+        if offset + 8 > entry.len() {
+            return None;
         }
-        let child = measure_inner(&path, opts, seen);
-        total += child.total_bytes;
-        partial |= child.partial;
+        let data_off = i32::from_ne_bytes(entry[offset..offset + 4].try_into().ok()?);
+        let data_len = u32::from_ne_bytes(entry[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let start = offset as i32 + data_off;
+        if start < 0 {
+            return None;
+        }
+        let start = start as usize;
+        let end = start.saturating_add(data_len).min(entry.len());
+        let mut bytes = &entry[start..end];
+        if bytes.last() == Some(&0) {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        name = OsString::from_vec(bytes.to_vec());
+        offset += 8;
     }
-    Measure {
-        total_bytes: total,
-        partial,
+    let mut dev = 0u64;
+    if common & ATTR_CMN_DEVID != 0 {
+        if offset + 4 > entry.len() {
+            return None;
+        }
+        dev = u32::from_ne_bytes(entry[offset..offset + 4].try_into().ok()?) as u64;
+        offset += 4;
     }
+    let mut obj_type = 0u32;
+    if common & ATTR_CMN_OBJTYPE != 0 {
+        if offset + 4 > entry.len() {
+            return None;
+        }
+        obj_type = u32::from_ne_bytes(entry[offset..offset + 4].try_into().ok()?);
+        offset += 4;
+    }
+    let mut ino = 0u64;
+    if common & ATTR_CMN_FILEID != 0 {
+        if offset + 8 > entry.len() {
+            return None;
+        }
+        ino = u64::from_ne_bytes(entry[offset..offset + 8].try_into().ok()?);
+        offset += 8;
+    }
+    if common & ATTR_CMN_ERROR != 0 {
+        if offset + 4 > entry.len() {
+            return None;
+        }
+        let err = u32::from_ne_bytes(entry[offset..offset + 4].try_into().ok()?);
+        offset += 4;
+        if err != 0 {
+            return None;
+        }
+    }
+    let mut alloc = None;
+    if dirattr & ATTR_DIR_ALLOCSIZE != 0 {
+        if offset + 8 > entry.len() {
+            return None;
+        }
+        let raw = i64::from_ne_bytes(entry[offset..offset + 8].try_into().ok()?);
+        offset += 8;
+        if raw >= 0 {
+            alloc = Some(raw as u64);
+        }
+    }
+    if fileattr & ATTR_FILE_ALLOCSIZE != 0 {
+        if offset + 8 > entry.len() {
+            return None;
+        }
+        let raw = i64::from_ne_bytes(entry[offset..offset + 8].try_into().ok()?);
+        if raw >= 0 {
+            alloc = Some(raw as u64);
+        }
+    }
+    if dev == 0 || ino == 0 || name.is_empty() {
+        return None;
+    }
+    let kind = if obj_type == VLNK {
+        Kind::Symlink
+    } else if obj_type == VDIR {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    let sized = alloc.is_some();
+    Some((
+        Ent {
+            name,
+            dev,
+            ino,
+            alloc: alloc.unwrap_or(0),
+            kind,
+        },
+        sized,
+    ))
 }
 
 #[cfg(test)]
@@ -318,7 +708,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -370,6 +760,59 @@ mod tests {
         let measured = measure(&dir, &opts(&dir, device_of(&dir), false));
         assert!(!measured.partial);
         assert_eq!(measured.total_bytes / 1024, du_kb(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_walk_reports_each_child_and_counts_a_cross_link_once() {
+        let dir = tmp("report");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let file = left.join("file");
+        fs::write(&file, vec![9u8; 64 * 1024]).unwrap();
+        fs::hard_link(&file, right.join("file")).unwrap();
+        let reports = Mutex::new(Vec::new());
+        let options = opts(&dir, device_of(&dir), false);
+        let measured = measure_with(&dir, &options, &|path, measure| {
+            reports
+                .lock()
+                .expect("reports")
+                .push((path.to_path_buf(), measure));
+        });
+        assert!(!measured.partial);
+        assert_eq!(measured.total_bytes / 1024, du_kb(&dir));
+        let reports = reports.lock().expect("reports");
+        let left_size = reports.iter().find(|(path, _)| path == &left).expect("left");
+        let right_size = reports
+            .iter()
+            .find(|(path, _)| path == &right)
+            .expect("right");
+        assert_eq!(left_size.1.total_bytes / 1024, du_kb(&left));
+        assert_eq!(right_size.1.total_bytes / 1024, du_kb(&right));
+        assert!(left_size.1.total_bytes + right_size.1.total_bytes > measured.total_bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_listing_matches_lstat() {
+        let dir = tmp("bulk");
+        fs::write(dir.join("file"), vec![8u8; 32 * 1024]).unwrap();
+        fs::create_dir(dir.join("empty")).unwrap();
+        let listing = list_dir(&dir).unwrap();
+        assert!(!listing.partial);
+        for ent in &listing.entries {
+            let meta = fs::symlink_metadata(dir.join(&ent.name)).unwrap();
+            assert_eq!(ent.ino, meta.ino(), "{}", ent.name.to_string_lossy());
+            assert_eq!(ent.dev, meta.dev(), "{}", ent.name.to_string_lossy());
+            assert_eq!(
+                ent.alloc,
+                allocated_bytes(&meta),
+                "{}",
+                ent.name.to_string_lossy()
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

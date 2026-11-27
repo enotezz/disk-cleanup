@@ -144,14 +144,15 @@ fn stop_worker(
     let _ = worker.join();
 }
 
-fn measure_paths(header: &Path, entries: &[model::Node]) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = entries
+fn measure_paths(header: &Path, entries: &[model::Node], header_cached: bool) -> Vec<PathBuf> {
+    if !header_cached {
+        return vec![header.to_path_buf()];
+    }
+    entries
         .iter()
         .filter(|node| node.kind == Kind::Directory && !node.excluded && node.measure.is_none())
         .map(|node| node.path.clone())
-        .collect();
-    paths.push(header.to_path_buf());
-    paths
+        .collect()
 }
 
 fn show_current(
@@ -210,7 +211,8 @@ fn show_current(
             );
         }
     }
-    for path in measure_paths(&dir, app.entries()) {
+    let header_cached = app.cached(&dir, device).is_some();
+    for path in measure_paths(&dir, app.entries(), header_cached) {
         enqueue_or_apply(app, path, device, epoch, tx);
     }
 }
@@ -251,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn child_directories_are_queued_before_the_header() {
+    fn uncached_header_is_one_walk() {
         let header = PathBuf::from("/work");
         let entries = vec![
             node("a", "/work/a", Kind::Directory, false),
@@ -260,12 +262,12 @@ mod tests {
             node("b", "/work/b", Kind::Directory, false),
         ];
         assert_eq!(
-            measure_paths(&header, &entries),
-            vec![
-                PathBuf::from("/work/a"),
-                PathBuf::from("/work/b"),
-                header,
-            ]
+            measure_paths(&header, &entries, false),
+            vec![header.clone()]
+        );
+        assert_eq!(
+            measure_paths(&header, &entries, true),
+            vec![PathBuf::from("/work/a"), PathBuf::from("/work/b")]
         );
     }
 
