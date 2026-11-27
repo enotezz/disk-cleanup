@@ -1,0 +1,332 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use std::os::unix::fs::MetadataExt;
+
+use crate::exclude::{directory_excluded, Exclude};
+use crate::size::allocated_bytes;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Directory,
+    File,
+    Symlink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub name: OsString,
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub excluded: bool,
+    pub own_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Measure {
+    pub total_bytes: u64,
+    pub partial: bool,
+}
+
+#[derive(Clone)]
+pub struct ScanOptions {
+    pub excludes: Vec<Exclude>,
+    pub roots: Vec<PathBuf>,
+    pub device: u64,
+    pub cancel: Arc<AtomicBool>,
+}
+
+pub fn list_children(dir: &Path, opts: &ScanOptions) -> io::Result<Vec<Child>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        let file_type = meta.file_type();
+        let kind = if file_type.is_symlink() {
+            Kind::Symlink
+        } else if file_type.is_dir() {
+            Kind::Directory
+        } else {
+            Kind::File
+        };
+        let excluded =
+            kind == Kind::Directory && directory_excluded(&path, &opts.roots, &opts.excludes);
+        out.push(Child {
+            name: entry.file_name(),
+            path,
+            kind,
+            excluded,
+            own_bytes: allocated_bytes(&meta),
+        });
+    }
+    Ok(out)
+}
+
+pub fn measure(dir: &Path, opts: &ScanOptions) -> Measure {
+    let mut seen = HashSet::new();
+    measure_inner(dir, opts, &mut seen)
+}
+
+fn measure_inner(dir: &Path, opts: &ScanOptions, seen: &mut HashSet<(u64, u64)>) -> Measure {
+    if opts.cancel.load(Ordering::Relaxed) {
+        return Measure {
+            total_bytes: 0,
+            partial: true,
+        };
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Measure {
+                total_bytes: 0,
+                partial: true,
+            };
+        }
+    };
+    let mut total = 0u64;
+    if seen.insert((meta.dev(), meta.ino())) {
+        total += allocated_bytes(&meta);
+    }
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_dir() || meta.dev() != opts.device {
+        return Measure {
+            total_bytes: total,
+            partial: false,
+        };
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            return Measure {
+                total_bytes: total,
+                partial: true,
+            };
+        }
+    };
+    let mut partial = false;
+    for entry in entries {
+        if opts.cancel.load(Ordering::Relaxed) {
+            partial = true;
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let child_meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
+        let child_type = child_meta.file_type();
+        if child_type.is_symlink() || !child_type.is_dir() {
+            if seen.insert((child_meta.dev(), child_meta.ino())) {
+                total += allocated_bytes(&child_meta);
+            }
+            continue;
+        }
+        if child_meta.dev() != opts.device {
+            if seen.insert((child_meta.dev(), child_meta.ino())) {
+                total += allocated_bytes(&child_meta);
+            }
+            continue;
+        }
+        if directory_excluded(&path, &opts.roots, &opts.excludes) {
+            continue;
+        }
+        let child = measure_inner(&path, opts, seen);
+        total += child.total_bytes;
+        partial |= child.partial;
+    }
+    Measure {
+        total_bytes: total,
+        partial,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exclude::parse_exclude;
+    use crate::size::allocated_bytes;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "disk-cleanup-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn opts(root: &Path, device: u64, cancel: bool) -> ScanOptions {
+        ScanOptions {
+            excludes: vec![parse_exclude("secrets").unwrap()],
+            roots: vec![root.to_path_buf()],
+            device,
+            cancel: Arc::new(AtomicBool::new(cancel)),
+        }
+    }
+
+    fn device_of(path: &Path) -> u64 {
+        fs::metadata(path).unwrap().dev()
+    }
+
+    fn du_kb(path: &Path) -> u64 {
+        let out = Command::new("/usr/bin/du")
+            .args(["-sk"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn measure_matches_du_sk() {
+        let dir = tmp("du");
+        fs::write(dir.join("file"), b"hello").unwrap();
+        fs::create_dir(dir.join("empty")).unwrap();
+        let measured = measure(&dir, &opts(&dir, device_of(&dir), false));
+        assert!(!measured.partial);
+        assert_eq!(measured.total_bytes / 1024, du_kb(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn secrets_directory_is_skipped_and_secrets_file_is_counted() {
+        let dir = tmp("secrets");
+        fs::create_dir_all(dir.join("nested").join("secrets")).unwrap();
+        fs::write(
+            dir.join("nested").join("secrets").join("hidden"),
+            vec![1u8; 1024 * 1024],
+        )
+        .unwrap();
+        fs::write(dir.join("secrets"), vec![2u8; 1024 * 1024]).unwrap();
+
+        let options = opts(&dir, device_of(&dir), false);
+        let children = list_children(&dir, &options).unwrap();
+        let secret_dir = children.iter().find(|c| c.name == "nested").unwrap();
+        assert_eq!(secret_dir.kind, Kind::Directory);
+        let secret_file = children.iter().find(|c| c.name == "secrets").unwrap();
+        assert_eq!(secret_file.kind, Kind::File);
+        assert!(!secret_file.excluded);
+
+        let nested = list_children(&dir.join("nested"), &options).unwrap();
+        let excluded = nested.iter().find(|c| c.name == "secrets").unwrap();
+        assert!(excluded.excluded);
+        assert_eq!(excluded.kind, Kind::Directory);
+
+        let measured = measure(&dir, &options);
+        let hidden = allocated_bytes(&fs::metadata(dir.join("nested").join("secrets").join("hidden")).unwrap());
+        let file = allocated_bytes(&fs::metadata(dir.join("secrets")).unwrap());
+        let du_bytes = du_kb(&dir) * 1024;
+        assert!(measured.total_bytes < du_bytes);
+        assert!(measured.total_bytes >= file);
+        assert!(du_bytes - measured.total_bytes >= hidden);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlink_to_directory_is_not_followed() {
+        let dir = tmp("link");
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("file"), vec![3u8; 64 * 1024]).unwrap();
+        std::os::unix::fs::symlink("sub", dir.join("link")).unwrap();
+        let measured = measure(&dir, &opts(&dir, device_of(&dir), false));
+        assert_eq!(measured.total_bytes / 1024, du_kb(&dir));
+
+        let loop_dir = tmp("loop");
+        std::os::unix::fs::symlink(".", loop_dir.join("self")).unwrap();
+        let finished = measure(&loop_dir, &opts(&loop_dir, device_of(&loop_dir), false));
+        assert!(!finished.partial);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&loop_dir).unwrap();
+    }
+
+    #[test]
+    fn other_device_is_a_leaf() {
+        let dir = tmp("dev");
+        fs::write(dir.join("file"), vec![4u8; 32 * 1024]).unwrap();
+        let wrong = device_of(&dir).wrapping_add(1);
+        let measured = measure(&dir, &opts(&dir, wrong, false));
+        assert_eq!(
+            measured.total_bytes,
+            allocated_bytes(&fs::symlink_metadata(&dir).unwrap())
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hard_links_count_once() {
+        let dir = tmp("hard");
+        let first = dir.join("a");
+        fs::write(&first, vec![5u8; 16 * 1024]).unwrap();
+        fs::hard_link(&first, dir.join("b")).unwrap();
+        let options = opts(&dir, device_of(&dir), false);
+        let children = list_children(&dir, &options).unwrap();
+        let a = children.iter().find(|c| c.name == "a").unwrap();
+        let b = children.iter().find(|c| c.name == "b").unwrap();
+        assert_eq!(a.own_bytes + b.own_bytes, a.own_bytes * 2);
+        let measured = measure(&dir, &options);
+        assert_eq!(measured.total_bytes / 1024, du_kb(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_child_marks_parent_partial() {
+        let dir = tmp("locked");
+        let child = dir.join("locked");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file"), vec![6u8; 8 * 1024]).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o000)).unwrap();
+        let measured = measure(&dir, &opts(&dir, device_of(&dir), false));
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(measured.partial);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_between_entries() {
+        let dir = tmp("cancel");
+        let child = dir.join("sub");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file"), vec![7u8; 64 * 1024]).unwrap();
+        let file_bytes = allocated_bytes(&fs::metadata(child.join("file")).unwrap());
+        let measured = measure(&dir, &opts(&dir, device_of(&dir), true));
+        assert!(measured.partial);
+        assert!(measured.total_bytes < file_bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
