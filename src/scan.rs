@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -41,6 +41,8 @@ pub struct ScanOptions {
     pub roots: Vec<PathBuf>,
     pub device: u64,
     pub cancel: Arc<AtomicBool>,
+    pub generation: Arc<AtomicU64>,
+    pub epoch: u64,
 }
 
 pub fn list_children(dir: &Path, opts: &ScanOptions) -> io::Result<Vec<Child>> {
@@ -77,7 +79,11 @@ pub fn list_children(dir: &Path, opts: &ScanOptions) -> io::Result<Vec<Child>> {
 }
 
 pub enum Request {
-    Measure { path: PathBuf, device: u64 },
+    Measure {
+        path: PathBuf,
+        device: u64,
+        epoch: u64,
+    },
     Stop,
 }
 
@@ -85,8 +91,28 @@ pub enum Outcome {
     Measured {
         path: PathBuf,
         device: u64,
+        epoch: u64,
         measure: Measure,
     },
+}
+
+pub fn directory_root(path: &Path) -> PathBuf {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return path.to_path_buf();
+    };
+    if !meta.file_type().is_symlink() {
+        return path.to_path_buf();
+    }
+    match fs::metadata(path) {
+        Ok(followed) if followed.is_dir() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+pub fn outcome_applies(epoch: u64, generation: u64) -> bool {
+    epoch == generation
 }
 
 pub fn spawn(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) -> JoinHandle<()> {
@@ -94,14 +120,19 @@ pub fn spawn(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) -> J
         while let Ok(request) = rx.recv() {
             match request {
                 Request::Stop => break,
-                Request::Measure { path, device } => {
+                Request::Measure { path, device, epoch } => {
+                    if opts.generation.load(Ordering::Relaxed) != epoch {
+                        continue;
+                    }
                     let mut opts = opts.clone();
                     opts.device = device;
+                    opts.epoch = epoch;
                     let measure = measure(&path, &opts);
                     let partial_cancel = opts.cancel.load(Ordering::Relaxed);
                     let _ = tx.send(Outcome::Measured {
                         path,
                         device,
+                        epoch,
                         measure,
                     });
                     if partial_cancel {
@@ -118,8 +149,12 @@ pub fn measure(dir: &Path, opts: &ScanOptions) -> Measure {
     measure_inner(dir, opts, &mut seen)
 }
 
+fn abandoned(opts: &ScanOptions) -> bool {
+    opts.cancel.load(Ordering::Relaxed) || opts.generation.load(Ordering::Relaxed) != opts.epoch
+}
+
 fn measure_inner(dir: &Path, opts: &ScanOptions, seen: &mut HashSet<(u64, u64)>) -> Measure {
-    if opts.cancel.load(Ordering::Relaxed) {
+    if abandoned(opts) {
         return Measure {
             total_bytes: 0,
             partial: true,
@@ -156,7 +191,7 @@ fn measure_inner(dir: &Path, opts: &ScanOptions, seen: &mut HashSet<(u64, u64)>)
     };
     let mut partial = false;
     for entry in entries {
-        if opts.cancel.load(Ordering::Relaxed) {
+        if abandoned(opts) {
             partial = true;
             break;
         }
@@ -210,7 +245,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::Arc;
 
     fn tmp(name: &str) -> PathBuf {
@@ -229,6 +264,8 @@ mod tests {
             roots: vec![root.to_path_buf()],
             device,
             cancel: Arc::new(AtomicBool::new(cancel)),
+            generation: Arc::new(AtomicU64::new(0)),
+            epoch: 0,
         }
     }
 
@@ -381,6 +418,7 @@ mod tests {
             .send(Request::Measure {
                 path: dir.clone(),
                 device,
+                epoch: 0,
             })
             .unwrap();
         match out_rx
@@ -390,8 +428,10 @@ mod tests {
             Outcome::Measured {
                 path,
                 device: got,
+                epoch,
                 measure,
             } => {
+                assert_eq!(epoch, 0);
                 assert_eq!(path, dir);
                 assert_eq!(got, device);
                 assert!(!measure.partial);
@@ -400,5 +440,78 @@ mod tests {
         req_tx.send(Request::Stop).unwrap();
         handle.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn changed_generation_is_partial_and_skips_the_child() {
+        let dir = tmp("gen");
+        let child = dir.join("sub");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file"), vec![9u8; 64 * 1024]).unwrap();
+        let file_bytes = allocated_bytes(&fs::metadata(child.join("file")).unwrap());
+        let mut options = opts(&dir, device_of(&dir), false);
+        options.generation = Arc::new(AtomicU64::new(5));
+        options.epoch = 1;
+        let measured = measure(&dir, &options);
+        assert!(measured.partial);
+        assert!(measured.total_bytes < file_bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spawn_skips_a_stale_epoch() {
+        let dir = tmp("epoch");
+        fs::write(dir.join("file"), b"abc").unwrap();
+        let device = device_of(&dir);
+        let mut options = opts(&dir, device, false);
+        options.generation = Arc::new(AtomicU64::new(2));
+        options.epoch = 2;
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let handle = spawn(options, req_rx, out_tx);
+        req_tx
+            .send(Request::Measure {
+                path: dir.join("stale"),
+                device,
+                epoch: 1,
+            })
+            .unwrap();
+        req_tx
+            .send(Request::Measure {
+                path: dir.clone(),
+                device,
+                epoch: 2,
+            })
+            .unwrap();
+        match out_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+        {
+            Outcome::Measured { path, epoch, .. } => {
+                assert_eq!(path, dir);
+                assert_eq!(epoch, 2);
+            }
+        }
+        req_tx.send(Request::Stop).unwrap();
+        handle.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlink_directory_root_is_the_target() {
+        let dir = tmp("linkroot");
+        fs::write(dir.join("file"), vec![1u8; 8192]).unwrap();
+        let link = std::env::temp_dir().join(format!("disk-cleanup-linkroot-link-{}", std::process::id()));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(directory_root(&link), fs::canonicalize(&dir).unwrap());
+        let _ = fs::remove_file(&link);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn outcome_from_an_older_epoch_does_not_apply() {
+        assert!(!outcome_applies(1, 2));
+        assert!(outcome_applies(2, 2));
     }
 }

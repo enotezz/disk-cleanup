@@ -70,6 +70,9 @@ pub fn header_text(app: &App) -> String {
         .map(|path| path.display().to_string())
         .unwrap_or_default();
     match app.header() {
+        Some(measure) if measure.partial => {
+            format!("{path} {} partial", format_bytes(measure.total_bytes))
+        }
         Some(measure) => format!("{path} {}", format_bytes(measure.total_bytes)),
         None => format!("{path} …"),
     }
@@ -91,21 +94,55 @@ pub fn action_from_key(key: KeyEvent) -> Option<Action> {
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let mut lines = vec![Line::from(header_text(app))];
-    for row in view_rows(app) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let width = area.width as usize;
+    frame.render_widget(
+        Paragraph::new(clip(&header_text(app), width)),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    if area.height >= 2 {
+        let footer_y = area.y + area.height - 1;
+        frame.render_widget(
+            Paragraph::new(clip(FOOTER, width)),
+            Rect::new(area.x, footer_y, area.width, 1),
+        );
+    }
+    let body_height = area.height.saturating_sub(2) as usize;
+    let rows = view_rows(app);
+    let start = window_start(rows.len(), app.cursor(), body_height);
+    for (offset, row) in rows.iter().skip(start).take(body_height).enumerate() {
         let style = if row.selected {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
             Style::default()
         };
-        let text = format!(
-            "{:<40} {:>10} {:<16} {}",
-            row.name, row.size, row.bar, row.marker
+        let text = clip(
+            &format!(
+                "{:<40} {:>10} {:<16} {}",
+                row.name, row.size, row.bar, row.marker
+            ),
+            width,
         );
-        lines.push(Line::from(Span::styled(text, style)));
+        let y = area.y + 1 + offset as u16;
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text, style))),
+            Rect::new(area.x, y, area.width, 1),
+        );
     }
-    lines.push(Line::from(FOOTER));
-    frame.render_widget(Paragraph::new(lines), Rect::new(area.x, area.y, area.width, area.height));
+}
+
+fn window_start(len: usize, cursor: usize, height: usize) -> usize {
+    if height == 0 || len <= height {
+        return 0;
+    }
+    let cursor = cursor.min(len - 1);
+    cursor.saturating_sub(height - 1)
+}
+
+fn clip(text: &str, width: usize) -> String {
+    text.chars().take(width).collect()
 }
 
 fn bar(size: u64, max: u64) -> String {
@@ -223,5 +260,67 @@ mod tests {
     #[test]
     fn footer_text_matches_the_plan() {
         assert_eq!(FOOTER, "j/k move   enter open   backspace up   q quit");
+    }
+
+    #[test]
+    fn partial_header_keeps_the_number_and_the_marker() {
+        let mut app = App::new(vec![PathBuf::from("/work")]);
+        app.show_children(Vec::new(), Some(1));
+        app.apply_measure(
+            PathBuf::from("/work"),
+            1,
+            Measure {
+                total_bytes: 0,
+                partial: true,
+            },
+        );
+        let text = header_text(&app);
+        assert!(text.contains("0B"), "{text}");
+        assert!(text.contains("partial"), "{text}");
+    }
+
+    #[test]
+    fn cursor_stays_on_screen_and_footer_stays_put() {
+        let mut app = App::new(vec![PathBuf::from("/work")]);
+        let children = (0..20)
+            .map(|index| child(&format!("d{index:02}"), Kind::Directory, false, 0))
+            .collect();
+        app.show_children(children, Some(1));
+        app.move_cursor(15);
+        let backend = ratatui::backend::TestBackend::new(80, 8);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let line = |y: u16| -> String {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        };
+        assert!(line(0).contains("/work"), "{}", line(0));
+        assert!(line(7).contains("q quit"), "{}", line(7));
+        let body: String = (1..7).map(line).collect();
+        assert!(body.contains("d15"), "{body}");
+        assert!(!body.contains("d00"), "{body}");
+    }
+
+    #[test]
+    fn a_long_name_does_not_wrap_onto_the_next_row() {
+        let mut app = App::new(vec![PathBuf::from("/work")]);
+        app.show_children(
+            vec![child(&"n".repeat(50), Kind::File, false, 10)],
+            Some(1),
+        );
+        let backend = ratatui::backend::TestBackend::new(20, 4);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let line = |y: u16| -> String {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        };
+        let name_rows = (0..4).filter(|y| line(*y).contains("nnn")).count();
+        assert_eq!(name_rows, 1, "{:?}", (0..4).map(line).collect::<Vec<_>>());
+        assert!(line(3).contains("q quit") || line(3).contains("j/k"), "{}", line(3));
     }
 }
