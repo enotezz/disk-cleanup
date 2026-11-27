@@ -78,6 +78,7 @@ fn browse(args: Args) -> io::Result<()> {
             cancel: Arc::clone(&cancel),
             generation: Arc::clone(&generation),
             epoch: 0,
+            overlap: None,
         },
         req_rx,
         out_tx,
@@ -98,7 +99,7 @@ fn browse(args: Args) -> io::Result<()> {
                 app.apply_measure(path, device, measure);
             }
         }
-        terminal.draw(|frame| draw(frame, &app))?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
@@ -193,6 +194,7 @@ fn show_current(
         cancel: Arc::clone(cancel),
         generation: Arc::clone(generation),
         epoch,
+        overlap: None,
     };
     match list_children(&dir, &options) {
         Ok(children) => app.show_children(children, Some(device)),

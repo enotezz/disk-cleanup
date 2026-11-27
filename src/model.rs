@@ -27,6 +27,7 @@ pub struct App {
     stack: Vec<PathBuf>,
     entries: Vec<Node>,
     cursor: usize,
+    scroll: usize,
     header: Option<Measure>,
     listing_device: Option<u64>,
     cache: HashMap<(PathBuf, u64), Measure>,
@@ -44,6 +45,7 @@ impl App {
             stack,
             entries: Vec::new(),
             cursor: 0,
+            scroll: 0,
             header: None,
             listing_device: None,
             cache: HashMap::new(),
@@ -66,6 +68,14 @@ impl App {
         self.cursor
     }
 
+    pub fn window_offset(&self) -> usize {
+        self.scroll
+    }
+
+    pub fn set_window_offset(&mut self, offset: usize) {
+        self.scroll = offset;
+    }
+
     pub fn header(&self) -> Option<&Measure> {
         self.header.as_ref()
     }
@@ -74,6 +84,7 @@ impl App {
         self.listing_device = listing_device;
         self.header = None;
         self.cursor = 0;
+        self.scroll = 0;
         self.entries = children
             .into_iter()
             .map(|child| {

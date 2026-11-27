@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -43,6 +43,13 @@ pub struct ScanOptions {
     pub cancel: Arc<AtomicBool>,
     pub generation: Arc<AtomicU64>,
     pub epoch: u64,
+    pub overlap: Option<Arc<Overlap>>,
+}
+
+pub struct Overlap {
+    pub in_flight: AtomicUsize,
+    pub peak: AtomicUsize,
+    pub wait_for: usize,
 }
 
 pub fn list_children(dir: &Path, opts: &ScanOptions) -> io::Result<Vec<Child>> {
@@ -115,33 +122,98 @@ pub fn outcome_applies(epoch: u64, generation: u64) -> bool {
     epoch == generation
 }
 
+fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 8)
+}
+
 pub fn spawn(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) -> JoinHandle<()> {
+    let count = worker_count();
+    let mut worker_txs = Vec::with_capacity(count);
+    let mut handles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (worker_tx, worker_rx) = mpsc::channel();
+        worker_txs.push(worker_tx);
+        let worker_opts = opts.clone();
+        let worker_tx_out = tx.clone();
+        handles.push(thread::spawn(move || {
+            worker_loop(worker_opts, worker_rx, worker_tx_out)
+        }));
+    }
     thread::spawn(move || {
-        while let Ok(request) = rx.recv() {
+        let mut next = 0usize;
+        loop {
+            let request = match rx.recv() {
+                Ok(request) => request,
+                Err(_) => {
+                    for worker_tx in &worker_txs {
+                        let _ = worker_tx.send(Request::Stop);
+                    }
+                    break;
+                }
+            };
             match request {
-                Request::Stop => break,
-                Request::Measure { path, device, epoch } => {
+                Request::Stop => {
+                    for worker_tx in &worker_txs {
+                        let _ = worker_tx.send(Request::Stop);
+                    }
+                    break;
+                }
+                Request::Measure { epoch, .. } => {
                     if opts.generation.load(Ordering::Relaxed) != epoch {
                         continue;
                     }
-                    let mut opts = opts.clone();
-                    opts.device = device;
-                    opts.epoch = epoch;
-                    let measure = measure(&path, &opts);
-                    let partial_cancel = opts.cancel.load(Ordering::Relaxed);
-                    let _ = tx.send(Outcome::Measured {
-                        path,
-                        device,
-                        epoch,
-                        measure,
-                    });
-                    if partial_cancel {
-                        break;
-                    }
+                    let _ = worker_txs[next % count].send(request);
+                    next += 1;
                 }
             }
         }
+        for handle in handles {
+            let _ = handle.join();
+        }
     })
+}
+
+fn worker_loop(opts: ScanOptions, rx: Receiver<Request>, tx: Sender<Outcome>) {
+    while let Ok(request) = rx.recv() {
+        match request {
+            Request::Stop => break,
+            Request::Measure { path, device, epoch } => {
+                if opts.generation.load(Ordering::Relaxed) != epoch {
+                    continue;
+                }
+                let mut opts = opts.clone();
+                opts.device = device;
+                opts.epoch = epoch;
+                if let Some(overlap) = opts.overlap.clone() {
+                    let now = overlap.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    overlap.peak.fetch_max(now, Ordering::SeqCst);
+                    let start = std::time::Instant::now();
+                    while overlap.in_flight.load(Ordering::SeqCst) < overlap.wait_for
+                        && start.elapsed() < std::time::Duration::from_millis(400)
+                    {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                let measure = measure(&path, &opts);
+                if let Some(overlap) = &opts.overlap {
+                    overlap.in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+                let partial_cancel = opts.cancel.load(Ordering::Relaxed);
+                let _ = tx.send(Outcome::Measured {
+                    path,
+                    device,
+                    epoch,
+                    measure,
+                });
+                if partial_cancel {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 pub fn measure(dir: &Path, opts: &ScanOptions) -> Measure {
@@ -245,7 +317,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     fn tmp(name: &str) -> PathBuf {
@@ -266,6 +338,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(cancel)),
             generation: Arc::new(AtomicU64::new(0)),
             epoch: 0,
+            overlap: None,
         }
     }
 
@@ -455,6 +528,52 @@ mod tests {
         let measured = measure(&dir, &options);
         assert!(measured.partial);
         assert!(measured.total_bytes < file_bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sibling_directories_are_measured_together() {
+        let dir = tmp("parallel");
+        let first = dir.join("a");
+        let second = dir.join("b");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(first.join("file"), b"a").unwrap();
+        fs::write(second.join("file"), b"b").unwrap();
+        let device = device_of(&dir);
+        let overlap = Arc::new(Overlap {
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            wait_for: 2,
+        });
+        let mut options = opts(&dir, device, false);
+        options.overlap = Some(Arc::clone(&overlap));
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let handle = spawn(options, req_rx, out_tx);
+        for path in [&first, &second] {
+            req_tx
+                .send(Request::Measure {
+                    path: path.clone(),
+                    device,
+                    epoch: 0,
+                })
+                .unwrap();
+        }
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match out_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok(Outcome::Measured { path, .. }) => got.push(path),
+                Err(err) => panic!("outcomes stopped at {got:?}: {err}"),
+            }
+        }
+        assert!(
+            overlap.peak.load(Ordering::SeqCst) >= 2,
+            "peak {}",
+            overlap.peak.load(Ordering::SeqCst)
+        );
+        req_tx.send(Request::Stop).unwrap();
+        handle.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

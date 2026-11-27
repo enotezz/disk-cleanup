@@ -92,7 +92,7 @@ pub fn action_from_key(key: KeyEvent) -> Option<Action> {
     }
 }
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     if area.height == 0 || area.width == 0 {
         return;
@@ -110,8 +110,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
         );
     }
     let body_height = area.height.saturating_sub(2) as usize;
+    let len = app.entries().len();
+    let cursor = app.cursor();
+    let start = window_start(app.window_offset(), len, cursor, body_height);
+    app.set_window_offset(start);
     let rows = view_rows(app);
-    let start = window_start(rows.len(), app.cursor(), body_height);
     for (offset, row) in rows.iter().skip(start).take(body_height).enumerate() {
         let style = if row.selected {
             Style::default().add_modifier(Modifier::REVERSED)
@@ -133,12 +136,19 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
-fn window_start(len: usize, cursor: usize, height: usize) -> usize {
-    if height == 0 || len <= height {
+fn window_start(scroll: usize, len: usize, cursor: usize, height: usize) -> usize {
+    if height == 0 || len == 0 {
         return 0;
     }
     let cursor = cursor.min(len - 1);
-    cursor.saturating_sub(height - 1)
+    let height = height.min(len);
+    let mut scroll = scroll.min(len - height);
+    if cursor < scroll {
+        scroll = cursor;
+    } else if cursor >= scroll + height {
+        scroll = cursor + 1 - height;
+    }
+    scroll
 }
 
 fn clip(text: &str, width: usize) -> String {
@@ -289,7 +299,7 @@ mod tests {
         app.move_cursor(15);
         let backend = ratatui::backend::TestBackend::new(80, 8);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         let line = |y: u16| -> String {
             (0..buffer.area.width)
@@ -304,6 +314,44 @@ mod tests {
     }
 
     #[test]
+    fn moving_up_inside_the_window_does_not_scroll() {
+        let mut app = App::new(vec![PathBuf::from("/work")]);
+        let children = (0..20)
+            .map(|index| child(&format!("d{index:02}"), Kind::Directory, false, 0))
+            .collect();
+        app.show_children(children, Some(1));
+        app.move_cursor(6);
+        let body = |app: &mut App| -> String {
+            let backend = ratatui::backend::TestBackend::new(80, 8);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (1..7)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        let _opened = body(&mut app);
+        app.move_cursor(-1);
+        let after_up = body(&mut app);
+        assert!(after_up.contains("d06"), "{after_up}");
+        assert!(!after_up.contains("d00"), "{after_up}");
+        for _ in 0..4 {
+            app.move_cursor(-1);
+            let still = body(&mut app);
+            assert!(!still.contains("d00"), "{still}");
+            assert!(still.contains("d06"), "{still}");
+        }
+        app.move_cursor(-1);
+        let shifted = body(&mut app);
+        assert!(shifted.contains("d00"), "{shifted}");
+        assert!(!shifted.contains("d06"), "{shifted}");
+    }
+
+    #[test]
     fn a_long_name_does_not_wrap_onto_the_next_row() {
         let mut app = App::new(vec![PathBuf::from("/work")]);
         app.show_children(
@@ -312,7 +360,7 @@ mod tests {
         );
         let backend = ratatui::backend::TestBackend::new(20, 4);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         let line = |y: u16| -> String {
             (0..buffer.area.width)
